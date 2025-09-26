@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Herb Watering Heatmap Tracker</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #111827;
+    --muted: #6b7280;
+    --grid-bg: #e5e7eb;
+    --on: #10b981;
+    --on-2: #34d399;
+    --on-3: #6ee7b7;
+    --on-4: #a7f3d0;
+    --border: #d1d5db;
+    --accent: #2563eb;
+  }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "Apple Color Emoji", "Segoe UI Emoji"; margin: 0; background: var(--bg); color: var(--fg); }
+  .container { max-width: 1100px; margin: 24px auto; padding: 0 16px; }
+  h1 { font-size: 1.25rem; margin: 0 0 6px; }
+  .sub { color: var(--muted); font-size: 0.95rem; margin-bottom: 16px; }
+  .controls { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0 20px; }
+  button, .chip { cursor: pointer; border: 1px solid var(--border); background: #fff; padding: 8px 10px; border-radius: 10px; font-size: 0.9rem; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .legend { display: flex; align-items: center; gap: 8px; margin-left: auto; font-size: 0.85rem; color: var(--muted); }
+  .swatch { width: 14px; height: 14px; border-radius: 3px; border: 1px solid var(--border); background: var(--grid-bg); }
+  .row { margin-bottom: 18px; }
+  .row-header { display: flex; align-items: baseline; gap: 10px; margin-bottom: 6px; }
+  .plant { font-weight: 600; }
+  .grid-wrap { overflow-x: auto; }
+  .grid { display: grid; grid-auto-flow: column; grid-auto-columns: 14px; grid-template-rows: repeat(7, 14px); gap: 3px; padding-bottom: 2px; }
+  .cell { width: 14px; height: 14px; border-radius: 3px; background: var(--grid-bg); border: 1px solid var(--border); box-sizing: border-box; }
+  .cell[data-level="1"] { background: var(--on-4); }
+  .cell[data-level="2"] { background: var(--on-3); }
+  .cell[data-level="3"] { background: var(--on-2); }
+  .cell[data-level="4"] { background: var(--on); }
+  .cell:hover { outline: 2px solid #00000020; }
+  .weekdays { display: grid; grid-template-rows: repeat(7, 14px); row-gap: 3px; margin-right: 8px; font-size: 0.72rem; color: var(--muted); }
+  .weekday { height: 14px; line-height: 14px; }
+  .footer { margin-top: 18px; font-size: 0.85rem; color: var(--muted); }
+  .notice { background: #f3f4f6; border: 1px dashed var(--border); padding: 10px; border-radius: 12px; margin-top: 16px; }
+  @media (max-width: 640px) {
+    .legend { width: 100%; justify-content: flex-start; margin-top: 8px; }
+  }
+</style>
+</head>
+<body>
+  <div class="container">
+    <h1>Herb Watering Heatmap</h1>
+    <div class="sub">Click a square to toggle watering for that day. Starts with <strong>today</strong> marked watered for all herbs.</div>
+    <div class="controls">
+      <button class="primary" id="markTodayAll">Mark today watered – all</button>
+      <button id="unmarkTodayAll">Unmark today – all</button>
+      <button id="exportCSV">Export CSV</button>
+      <button id="reset">Reset data</button>
+      <div class="legend">
+        Legend:
+        <div class="swatch"></div> none
+        <div class="swatch" style="background: var(--on-4)"></div> 1x
+        <div class="swatch" style="background: var(--on-3)"></div> 2x
+        <div class="swatch" style="background: var(--on-2)"></div> 3x
+        <div class="swatch" style="background: var(--on)"></div> 4x+
+      </div>
+    </div>
+
+    <div id="rows"></div>
+
+    <div class="notice">
+      <strong>How to use in Notion:</strong> Publish this file (e.g., GitHub Pages) and paste the URL into a Notion Embed block. Data is saved per-browser via localStorage.
+    </div>
+    <div class="footer">Plants: Basil, Rosemary, Parsley, Chives, Mint, Coriander • Timezone: browser local</div>
+  </div>
+
+<script>
+(function(){
+  const PLANTS = ["Basil", "Rosemary", "Parsley", "Chives", "Mint", "Coriander"];
+  const STORAGE_KEY = "herb_watering_heatmap_v1";
+  const today = new Date(); today.setHours(0,0,0,0);
+
+  function startOfWeek(d) {
+    const x = new Date(d);
+    // GitHub heatmap starts on Sunday; we'll start on Monday for EU style
+    const day = (x.getDay() + 6) % 7; // 0=Mon,...6=Sun
+    x.setDate(x.getDate() - day);
+    x.setHours(0,0,0,0);
+    return x;
+  }
+
+  function daysBetween(a,b){ return Math.round((b - a) / 86400000); }
+
+  function getDateISO(d){ return d.toISOString().slice(0,10); }
+
+  // Build a 53-week window ending today (approx a year)
+  const endDate = new Date(today);
+  const start = startOfWeek(new Date(today)); // Monday of this week
+  // go back 52 weeks (364 days)
+  const startDate = new Date(start); startDate.setDate(startDate.getDate() - 52*7);
+
+  function load() {
+    try { return JSON.parse(localStorage.getItem(STORAGE_KEY)) || {}; }
+    catch(e){ return {}; }
+  }
+  function save(data) {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+  }
+
+  const data = load();
+
+  // Initialize structure
+  for (const p of PLANTS) {
+    if (!data[p]) data[p] = {};
+  }
+
+  // Ensure today marked as watered once for all plants on first visit
+  if (!data.__initialized_today__) {
+    const iso = getDateISO(today);
+    for (const p of PLANTS) {
+      data[p][iso] = (data[p][iso] || 0) + 1;
+    }
+    data.__initialized_today__ = true;
+    save(data);
+  }
+
+  const rowsEl = document.getElementById('rows');
+
+  function renderRow(plant) {
+    const row = document.createElement('div');
+    row.className = 'row';
+
+    const header = document.createElement('div');
+    header.className = 'row-header';
+    const name = document.createElement('div');
+    name.className = 'plant';
+    name.textContent = plant;
+    header.appendChild(name);
+    row.appendChild(header);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'grid-wrap';
+    const grid = document.createElement('div');
+    grid.className = 'grid';
+
+    // Pre-render cells for each day from startDate to endDate
+    const days = daysBetween(startDate, endDate) + 1;
+    for (let i=0; i<days; i++) {
+      const d = new Date(startDate);
+      d.setDate(startDate.getDate() + i);
+      const iso = getDateISO(d);
+      const cell = document.createElement('div');
+      cell.className = 'cell';
+      const count = data[plant][iso] || 0;
+      const level = Math.min(4, count);
+      if (level > 0) cell.setAttribute('data-level', String(level));
+
+      cell.title = `${plant} — ${iso}${count ? `: watered ${count}x` : ''}`;
+      cell.dataset.iso = iso;
+      cell.dataset.plant = plant;
+
+      // Disable clicks for future dates
+      if (d > today) {
+        cell.style.opacity = 0.4;
+        cell.style.pointerEvents = 'none';
+      } else {
+        cell.addEventListener('click', () => {
+          const key = cell.dataset.plant;
+          const date = cell.dataset.iso;
+          data[key][date] = (data[key][date] || 0) + 1;
+          const lvl = Math.min(4, data[key][date]);
+          cell.setAttribute('data-level', String(lvl));
+          cell.title = `${key} — ${date}: watered ${data[key][date]}x`;
+          save(data);
+        });
+        cell.addEventListener('contextmenu', (e) => {
+          e.preventDefault();
+          const key = cell.dataset.plant;
+          const date = cell.dataset.iso;
+          if (data[key][date]) {
+            data[key][date] -= 1;
+            if (data[key][date] <= 0) {
+              delete data[key][date];
+              cell.removeAttribute('data-level');
+              cell.title = `${key} — ${date}`;
+            } else {
+              const lvl = Math.min(4, data[key][date]);
+              cell.setAttribute('data-level', String(lvl));
+              cell.title = `${key} — ${date}: watered ${data[key][date]}x`;
+            }
+            save(data);
+          }
+        });
+      }
+
+      grid.appendChild(cell);
+    }
+
+    wrap.appendChild(grid);
+    row.appendChild(wrap);
+    return row;
+  }
+
+  // Weekday labels (Mon, Wed, Fri for compactness)
+  const rowsContainer = document.getElementById('rows');
+  for (const plant of PLANTS) {
+    rowsContainer.appendChild(renderRow(plant));
+  }
+
+  // Buttons
+  document.getElementById('markTodayAll').addEventListener('click', () => {
+    const iso = getDateISO(today);
+    for (const p of PLANTS) {
+      data[p][iso] = (data[p][iso] || 0) + 1;
+    }
+    save(data);
+    // re-render today's cells quickly
+    document.querySelectorAll(`.cell[data-iso="${getDateISO(today)}"]`);
+    document.querySelectorAll('.cell').forEach(c => {
+      if (c.dataset.iso === iso) {
+        const key = c.dataset.plant;
+        const lvl = Math.min(4, (data[key][iso] || 0));
+        if (lvl > 0) c.setAttribute('data-level', String(lvl));
+        c.title = `${key} — ${iso}: watered ${data[key][iso]}x`;
+      }
+    });
+  });
+
+  document.getElementById('unmarkTodayAll').addEventListener('click', () => {
+    const iso = getDateISO(today);
+    for (const p of PLANTS) {
+      if (data[p][iso]) {
+        data[p][iso] -= 1;
+        if (data[p][iso] <= 0) delete data[p][iso];
+      }
+    }
+    save(data);
+    document.querySelectorAll('.cell').forEach(c => {
+      if (c.dataset.iso === iso) {
+        const key = c.dataset.plant;
+        const count = data[key][iso] || 0;
+        if (count <= 0) {
+          c.removeAttribute('data-level');
+          c.title = `${key} — ${iso}`;
+        } else {
+          const lvl = Math.min(4, count);
+          c.setAttribute('data-level', String(lvl));
+          c.title = `${key} — ${iso}: watered ${count}x`;
+        }
+      }
+    });
+  });
+
+  document.getElementById('exportCSV').addEventListener('click', () => {
+    // CSV columns: date, plant, watered_count
+    const rows = [["date","plant","watered_count"]];
+    const allDates = new Set();
+    for (const p of PLANTS) {
+      Object.keys(data[p]).forEach(k => { if (k !== "__initialized_today__") allDates.add(k); });
+    }
+    const sortedDates = Array.from(allDates).sort();
+    for (const date of sortedDates) {
+      for (const p of PLANTS) {
+        const count = data[p][date] || 0;
+        if (count > 0) rows.push([date, p, String(count)]);
+      }
+    }
+    const csv = rows.map(r => r.map(x => /[",\n]/.test(x) ? `"${x.replace(/"/g,'""')}"` : x).join(",")).join("\n");
+    const blob = new Blob([csv], {type: "text/csv"});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = "herb_watering_log.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  document.getElementById('reset').addEventListener('click', () => {
+    if (!confirm("Reset all watering data?")) return;
+    const fresh = {};
+    for (const p of PLANTS) fresh[p] = {};
+    // mark today once for all again
+    const iso = getDateISO(today);
+    for (const p of PLANTS) fresh[p][iso] = 1;
+    fresh.__initialized_today__ = true;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
+    location.reload();
+  });
+})();
+</script>
+</body>
+</html>
